@@ -1,0 +1,21 @@
+# Demo config: talks to examples/fake_upstream.py — no real Trae account needed.
+#
+#   python examples/fake_upstream.py --port 8799
+#   python -m traegw serve --config examples/gateway.demo.toml
+#   curl -H "Authorization: Bearer sk-demo" http://127.0.0.1:8790/v1/models
+
+[server]
+host = "127.0.0.1"
+port = 8790
+api_keys = ["sk-demo"]
+models = ["demo-model"]
+
+[upstream]
+# Overrides the real Trae hosts (REALM_HOSTS); point this at the fake upstream.
+hosts = ["http://127.0.0.1:8799"]
+
+[[accounts]]
+name = "demo-a"
+token = "cn-demo-token"
+realm = "cn"
+user_id = "demo-user"

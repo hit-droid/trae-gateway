@@ -1,0 +1,15 @@
+.git
+.github
+tests
+examples
+__pycache__
+*.pyc
+*.pyo
+*.egg-info
+dist
+build
+.venv
+*.jsonl
+*.toml
+!pyproject.toml
+!examples

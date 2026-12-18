@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trae-gateway"
+version = "0.1.0"
+description = "OpenAI-compatible reverse-proxy gateway for Trae (CN / INTL): account pool, SSE translation, metrics"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "hit-droid" }]
+keywords = ["trae", "openai", "gateway", "reverse-proxy", "llm", "sse"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: Proxy Servers",
+]
+dependencies = []
+
+[project.scripts]
+traegw = "traegw.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/hit-droid/trae-gateway"
+Source = "https://github.com/hit-droid/trae-gateway"
+
+[tool.setuptools]
+packages = ["traegw"]

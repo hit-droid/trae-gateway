@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Unit + integration tests
+        run: python -m unittest discover -s tests -v
+      - name: Smoke test (fake upstream + gateway + curl)
+        run: |
+          python examples/fake_upstream.py --port 8799 &
+          python -m traegw serve --config examples/gateway.demo.toml &
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:8790/health >/dev/null && break; sleep 0.25; done
+          echo "--- health"; curl -sf http://127.0.0.1:8790/health
+          echo; echo "--- models"; curl -sf -H "Authorization: Bearer sk-demo" http://127.0.0.1:8790/v1/models
+          echo; echo "--- chat (non-stream)"
+          curl -sf -H "Authorization: Bearer sk-demo" -H "Content-Type: application/json" -d '{"model":"demo-model","messages":[{"role":"user","content":"hello"}]}' http://127.0.0.1:8790/v1/chat/completions
+          echo; echo "--- chat (stream)"
+          curl -sN -H "Authorization: Bearer sk-demo" -H "Content-Type: application/json" -d '{"model":"demo-model","messages":[{"role":"user","content":"hello"}],"stream":true}' http://127.0.0.1:8790/v1/chat/completions
+          echo; echo "--- metrics"
+          curl -sf http://127.0.0.1:8790/metrics | head -30
+      - name: Package build
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build container image
+        run: docker build -t trae-gateway:ci .

@@ -1,0 +1,37 @@
+# Real config template: copy to gateway.toml (outside the repo), fill in tokens.
+#
+#   traegw doctor  --config gateway.toml          # config sanity check
+#   traegw doctor  --config gateway.toml --live --model <model-id>
+#   traegw serve   --config gateway.toml
+
+[server]
+host = "127.0.0.1"
+port = 8790
+# Clients must send: Authorization: Bearer <one of these>
+api_keys = ["sk-change-me"]
+# Advertised by GET /v1/models (Trae model ids vary by realm/plan; check the
+# official model list for your account — e.g. deepseek-V3 on CN, seed_m8 on INTL).
+models = ["deepseek-V3"]
+# request_timeout = 300      # seconds per upstream request
+# max_attempts = 4           # accounts tried per request before giving up
+# cooldown = 60              # base seconds an account is benched after an account-level error
+# access_log = "traegw-access.jsonl"   # JSONL access log path
+
+# Optional: override the chat hosts for every account (must serve
+# /api/ide/v1/llm_raw_chat). Useful for a local fake upstream or a proxy.
+# [upstream]
+# hosts = ["http://127.0.0.1:8799"]
+
+[[accounts]]
+name = "cn-main"
+# Trae CN access token (sent as "Authorization: Cloud-IDE-JWT <token>").
+token = "PASTE_CN_ACCESS_TOKEN"
+realm = "cn"
+# user_id = "..."     # optional, becomes x-uid; device/machine ids derive from it
+# device_id = "..."   # optional overrides for X-Device-Id / X-Machine-Id
+# machine_id = "..."
+
+# [[accounts]]
+# name = "intl-main"
+# token = "PASTE_INTL_ACCESS_TOKEN"
+# realm = "intl"
