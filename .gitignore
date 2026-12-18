@@ -9,3 +9,6 @@ venv/
 *.jsonl
 gateway.toml
 .env
+traegw-demo-*.json
+traegw-stats.json
+traegw-state.json

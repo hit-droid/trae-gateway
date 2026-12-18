@@ -3,19 +3,48 @@
 #   python examples/fake_upstream.py --port 8799
 #   python -m traegw serve --config examples/gateway.demo.toml
 #   curl -H "Authorization: Bearer sk-demo" http://127.0.0.1:8790/v1/models
+#
+# It exercises every v0.2.0 feature against the fake upstream:
+#   * two accounts + round-robin load balancing; account "demo-b" starts with a
+#     revoked token, so its first request triggers an ExchangeToken refresh and
+#     a same-account retry
+#   * model discovery (GET /v1/models merges the fake catalog)
+#   * stats snapshot (GET /admin/stats) persisted to traegw-demo-stats.json
+#   * rotated tokens persisted to traegw-demo-state.json (gitignored: *.jsonl
+#     not used here, delete the two files to reset the demo)
 
 [server]
 host = "127.0.0.1"
 port = 8790
 api_keys = ["sk-demo"]
-models = ["demo-model"]
+models = ["demo-model", "tool-model"]
+load_balancer = "round-robin"       # round-robin | least-inflight | least-failures | random
+# rate_limit_rpm = 600              # optional per-API-key requests/minute
+# rate_limit_tpm = 120000           # optional per-API-key tokens/minute
+model_discovery = true
+catalog_function = "solo_work_lite" # solo_work_lite | chat_v3
+catalog_ttl = 60
+stats_file = "traegw-demo-stats.json"
+state_file = "traegw-demo-state.json"
+auto_refresh = true
 
 [upstream]
-# Overrides the real Trae hosts (REALM_HOSTS); point this at the fake upstream.
+# Overrides the real Trae chat hosts (REALM_HOSTS); point this at the fake upstream.
 hosts = ["http://127.0.0.1:8799"]
+# Overrides the OAuth ExchangeToken hosts (auth_hosts_for) for the same reason.
+auth_hosts = ["http://127.0.0.1:8799"]
 
 [[accounts]]
 name = "demo-a"
 token = "cn-demo-token"
 realm = "cn"
 user_id = "demo-user"
+
+[[accounts]]
+name = "demo-b"
+# Revoked access token on purpose (the fake upstream answers HTTP 1001) plus a
+# refresh token: the gateway exchanges it for a fresh token and retries.
+token = "cn-refresh-demo"
+refresh_token = "rt-demo"
+realm = "cn"
+user_id = "demo-user-2"

@@ -8,6 +8,7 @@
 host = "127.0.0.1"
 port = 8790
 # Clients must send: Authorization: Bearer <one of these>
+# (or x-api-key: <one of these> for Anthropic-style clients on /v1/messages)
 api_keys = ["sk-change-me"]
 # Advertised by GET /v1/models (Trae model ids vary by realm/plan; check the
 # official model list for your account — e.g. deepseek-V3 on CN, seed_m8 on INTL).
@@ -16,11 +17,21 @@ models = ["deepseek-V3"]
 # max_attempts = 4           # accounts tried per request before giving up
 # cooldown = 60              # base seconds an account is benched after an account-level error
 # access_log = "traegw-access.jsonl"   # JSONL access log path
+# load_balancer = "round-robin"        # round-robin | least-inflight | least-failures | random
+# rate_limit_rpm = 60        # optional per-API-key requests/minute (0 = off)
+# rate_limit_tpm = 200000    # optional per-API-key tokens/minute (0 = off)
+# model_discovery = true     # merge the account's Trae model catalog into /v1/models
+# catalog_function = "solo_work_lite"  # catalog to query: solo_work_lite | chat_v3
+# stats_file = "traegw-stats.json"     # persist GET /admin/stats across restarts
+# state_file = "traegw-state.json"     # persist rotated tokens from OAuth refresh (0600)
+# auto_refresh = true        # refresh access tokens with refresh_token when near expiry
+# refresh_skew = 120         # refresh when the token expires within this many seconds
 
 # Optional: override the chat hosts for every account (must serve
 # /api/ide/v1/llm_raw_chat). Useful for a local fake upstream or a proxy.
 # [upstream]
 # hosts = ["http://127.0.0.1:8799"]
+# auth_hosts = ["http://127.0.0.1:8799"]   # also override ExchangeToken hosts
 
 [[accounts]]
 name = "cn-main"
@@ -30,8 +41,19 @@ realm = "cn"
 # user_id = "..."     # optional, becomes x-uid; device/machine ids derive from it
 # device_id = "..."   # optional overrides for X-Device-Id / X-Machine-Id
 # machine_id = "..."
+# refresh_token = "rt-..."   # optional: enables POST /admin/refresh + auto refresh
+# expires_at = 1799999999    # optional unix seconds; drives pre-flight refresh
+# refresh_expires_at = 0
+
+# [[accounts]]
+# name = "cn-backup"
+# token = "PASTE_SECOND_CN_TOKEN"
+# realm = "cn"
+# refresh_token = "rt-..."
+# user_id = "..."
 
 # [[accounts]]
 # name = "intl-main"
 # token = "PASTE_INTL_ACCESS_TOKEN"
 # realm = "intl"
+# refresh_token = "rt-..."   # note: INTL refresh may additionally require DeviceProof

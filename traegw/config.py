@@ -64,6 +64,7 @@ class GatewayConfig:
     accounts: list[AccountConfig] = field(default_factory=list)
     models: list[str] = field(default_factory=list)
     upstream_hosts: list[str] = field(default_factory=list)
+    auth_hosts: list[str] = field(default_factory=list)
     request_timeout: float = 300.0
     max_attempts: int = 4
     cooldown_seconds: float = 60.0
@@ -188,6 +189,7 @@ def load_config(path: str | None = None) -> GatewayConfig:
         cfg.stats_file = os.environ.get("TRAEGW_STATS_FILE", "")
         cfg.state_file = os.environ.get("TRAEGW_STATE_FILE", "")
         cfg.access_log = os.environ.get("TRAEGW_ACCESS_LOG", "")
+        cfg.auth_hosts = _as_str_list(os.environ.get("TRAEGW_AUTH_HOSTS", ""), "auth_hosts")
         return cfg
 
     with open(path, "rb") as fh:
@@ -209,6 +211,7 @@ def load_config(path: str | None = None) -> GatewayConfig:
         api_keys=_as_str_list(server.get("api_keys"), "server.api_keys"),
         models=_as_str_list(server.get("models"), "server.models"),
         upstream_hosts=_as_str_list(upstream.get("hosts"), "upstream.hosts"),
+        auth_hosts=_as_str_list(upstream.get("auth_hosts"), "upstream.auth_hosts"),
         request_timeout=_float_value(server.get("request_timeout"), 300.0),
         max_attempts=max(1, _int_value(server.get("max_attempts"), 4)),
         cooldown_seconds=_float_value(server.get("cooldown"), 60.0),

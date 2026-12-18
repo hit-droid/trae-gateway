@@ -232,7 +232,9 @@ class TokenStore:
             if stale_token is not None and current.token != stale_token:
                 return current
             update = exchange_refresh_token(
-                current, timeout=self.timeout if timeout is None else timeout
+                current,
+                timeout=self.timeout if timeout is None else timeout,
+                hosts=(self.cfg.auth_hosts or None),
             )
             fresh = replace(
                 current,

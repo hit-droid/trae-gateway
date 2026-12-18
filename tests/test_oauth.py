@@ -165,6 +165,15 @@ class TokenStoreTests(unittest.TestCase):
             self.assertEqual(len(self.fake.exchange_calls), before)
             self.assertTrue(store.snapshot()["last_refresh"]["a"]["ok"])
 
+    def test_refresh_uses_configured_auth_hosts(self):
+        # No mock.patch here: cfg.auth_hosts must steer ExchangeToken at the fake.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg(tmp, auth_hosts=[self.fake.url])
+            store = TokenStore(cfg)
+            account = AccountConfig(name="h", token="old", realm="cn", refresh_token="rt-1")
+            fresh = store.refresh(account)
+            self.assertTrue(fresh.token.startswith("cn-refreshed-"))
+
     def test_note_failure_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = self._cfg(tmp)
@@ -174,6 +183,23 @@ class TokenStoreTests(unittest.TestCase):
             snap = store.snapshot()
             self.assertFalse(snap["last_refresh"]["a"]["ok"])
             self.assertIn("nope", snap["last_refresh"]["a"]["error"])
+
+
+class AuthHostsConfigTests(unittest.TestCase):
+    def test_toml_auth_hosts_parsed(self):
+        from traegw.config import load_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "gw.toml")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '[server]\napi_keys = ["k"]\nmodels = ["m"]\n\n'
+                    '[upstream]\nhosts = ["http://127.0.0.1:1"]\nauth_hosts = ["http://127.0.0.1:2"]\n\n'
+                    '[[accounts]]\nname = "a"\ntoken = "t"\nrealm = "cn"\n'
+                )
+            cfg = load_config(path)
+            self.assertEqual(cfg.auth_hosts, ["http://127.0.0.1:2"])
+            self.assertEqual(cfg.upstream_hosts, ["http://127.0.0.1:1"])
 
 
 if __name__ == "__main__":

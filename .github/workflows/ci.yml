@@ -22,19 +22,45 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Unit + integration tests
         run: python -m unittest discover -s tests -v
-      - name: Smoke test (fake upstream + gateway + curl)
+      - name: CLI version
         run: |
+          python -m traegw --version
+          python -m traegw doctor --config examples/gateway.demo.toml
+      - name: Smoke test (fake upstream + gateway + curl, four protocols)
+        run: |
+          set -euo pipefail
           python examples/fake_upstream.py --port 8799 &
           python -m traegw serve --config examples/gateway.demo.toml &
           for i in $(seq 1 40); do curl -sf http://127.0.0.1:8790/health >/dev/null && break; sleep 0.25; done
           echo "--- health"; curl -sf http://127.0.0.1:8790/health
-          echo; echo "--- models"; curl -sf -H "Authorization: Bearer sk-demo" http://127.0.0.1:8790/v1/models
+          echo; echo "--- models (config + catalog)"; curl -sf -H "Authorization: Bearer sk-demo" http://127.0.0.1:8790/v1/models
+          echo; echo "--- model lookup"; curl -sf -H "Authorization: Bearer sk-demo" http://127.0.0.1:8790/v1/models/catalog-alpha
           echo; echo "--- chat (non-stream)"
           curl -sf -H "Authorization: Bearer sk-demo" -H "Content-Type: application/json" -d '{"model":"demo-model","messages":[{"role":"user","content":"hello"}]}' http://127.0.0.1:8790/v1/chat/completions
           echo; echo "--- chat (stream)"
           curl -sN -H "Authorization: Bearer sk-demo" -H "Content-Type: application/json" -d '{"model":"demo-model","messages":[{"role":"user","content":"hello"}],"stream":true}' http://127.0.0.1:8790/v1/chat/completions
+          echo; echo "--- chat + tools (tool-model answers with a tool_call)"
+          curl -sf -H "Authorization: Bearer sk-demo" -H "Content-Type: application/json" -d '{"model":"tool-model","messages":[{"role":"user","content":"weather in Paris?"}],"tools":[{"type":"function","function":{"name":"get_weather","description":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}' http://127.0.0.1:8790/v1/chat/completions
+          echo; echo "--- legacy completions"
+          curl -sf -H "Authorization: Bearer sk-demo" -H "Content-Type: application/json" -d '{"model":"demo-model","prompt":"hello"}' http://127.0.0.1:8790/v1/completions
+          echo; echo "--- Anthropic messages (non-stream)"
+          curl -sf -H "x-api-key: sk-demo" -H "Content-Type: application/json" -H "anthropic-version: 2023-06-01" -d '{"model":"demo-model","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}' http://127.0.0.1:8790/v1/messages
+          echo; echo "--- Anthropic messages (stream)"
+          curl -sN -H "x-api-key: sk-demo" -H "Content-Type: application/json" -H "anthropic-version: 2023-06-01" -d '{"model":"demo-model","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hello"}]}' http://127.0.0.1:8790/v1/messages
+          echo; echo "--- Responses API (non-stream)"
+          curl -sf -H "Authorization: Bearer sk-demo" -H "Content-Type: application/json" -d '{"model":"demo-model","input":"hello"}' http://127.0.0.1:8790/v1/responses
+          echo; echo "--- Responses API (stream)"
+          curl -sN -H "Authorization: Bearer sk-demo" -H "Content-Type: application/json" -d '{"model":"demo-model","input":"hello","stream":true}' http://127.0.0.1:8790/v1/responses
+          echo; echo "--- catalog refresh (chat_v3)"
+          curl -sf -H "Authorization: Bearer sk-demo" -H "Content-Type: application/json" -X POST -d '{"function":"chat_v3"}' http://127.0.0.1:8790/admin/catalog/refresh
+          echo; echo "--- admin refresh (ExchangeToken for demo-b)"
+          curl -sf -H "Authorization: Bearer sk-demo" -H "Content-Type: application/json" -X POST -d '{"account":"demo-b"}' http://127.0.0.1:8790/admin/refresh
+          echo; echo "--- admin stats"
+          curl -sf -H "Authorization: Bearer sk-demo" http://127.0.0.1:8790/admin/stats
           echo; echo "--- metrics"
-          curl -sf http://127.0.0.1:8790/metrics | head -30
+          curl -sf http://127.0.0.1:8790/metrics | head -40
+          echo; echo "--- reset stats"
+          curl -sf -H "Authorization: Bearer sk-demo" -X POST http://127.0.0.1:8790/admin/stats/reset
       - name: Package build
         run: |
           python -m pip install --upgrade pip build

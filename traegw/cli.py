@@ -147,6 +147,8 @@ def cmd_doctor(args) -> int:
         print("api keys: none — the gateway would be OPEN; set server.api_keys")
     if cfg.upstream_hosts:
         print("upstream override: " + ", ".join(cfg.upstream_hosts))
+    if cfg.auth_hosts:
+        print("auth host override: " + ", ".join(cfg.auth_hosts))
     print("load balancer: " + cfg.load_balancer)
     if cfg.rate_limit_rpm or cfg.rate_limit_tpm:
         print("rate limit: rpm=" + str(cfg.rate_limit_rpm) + " tpm=" + str(cfg.rate_limit_tpm))
