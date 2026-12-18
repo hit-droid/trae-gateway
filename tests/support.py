@@ -1,9 +1,14 @@
 """Test harness: fake Trae upstream + gateway helpers.
 
-The fake upstream speaks just enough of ``/api/ide/v1/llm_raw_chat`` to
-exercise the gateway end to end: auth-flavour checks, parts-array validation,
-chunked SSE streams with metadata/output/token_usage/done and the business
-error codes (1001 / 1005 / 4001 / 4008).
+The fake upstream speaks just enough of the Trae endpoints the gateway uses:
+
+* ``POST /api/ide/v1/llm_raw_chat`` – auth-flavour checks, parts-array
+  validation, chunked SSE streams with metadata/output/token_usage/done,
+  the business error codes (1001 / 1005 / 4001 / 4008 / 4027) and a
+  ``tool-model`` that answers with a tool call.
+* ``POST /api/ide/v1/get_detail_param`` – a small model catalog.
+* ``POST /cloudide/api/v3/trae/oauth/ExchangeToken`` – rotating refresh
+  tokens (CN flavour).
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -22,8 +28,26 @@ from traegw.config import AccountConfig, GatewayConfig  # noqa: E402
 from traegw.server import make_server  # noqa: E402
 
 CHAT_PATH = "/api/ide/v1/llm_raw_chat"
+DETAIL_PATH = "/api/ide/v1/get_detail_param"
+EXCHANGE_PATH = "/cloudide/api/v3/trae/oauth/ExchangeToken"
 CRLF = bytes((13, 10))
 LF = chr(10)
+
+CATALOG = {
+    "solo_work_lite": [
+        {
+            "config_name": "catalog-alpha",
+            "model_name": "alpha-raw",
+            "display_name": "Catalog Alpha",
+            "multimodal": False,
+            "toolcall_compatible": True,
+        },
+        {"config_name": "catalog-beta", "model_name": "beta-raw", "display_name": "Catalog Beta"},
+    ],
+    "chat_v3": [
+        {"config_name": "catalog-gamma", "model_name": "gamma-raw", "display_name": "Catalog Gamma"},
+    ],
+}
 
 
 def sse_frame(event: str, payload) -> bytes:
@@ -37,8 +61,12 @@ class FakeTraeServer(ThreadingHTTPServer):
     def __init__(self, address=("127.0.0.1", 0)):
         super().__init__(address, FakeTraeHandler)
         self.requests: list[dict] = []
+        self.catalog_calls: list[dict] = []
+        self.exchange_calls: list[dict] = []
         self.lock = threading.Lock()
         self.stream_texts = ["你好", "，世界"]
+        self.refresh_counter = 0
+        self.catalog_models = CATALOG
         self.url = "http://%s:%d" % self.server_address[:2]
 
 
@@ -56,6 +84,17 @@ class FakeTraeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length else b""
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None
+
     def _chunk(self, data: bytes) -> None:
         self.wfile.write(("%x" % len(data)).encode("ascii") + CRLF + data + CRLF)
         self.wfile.flush()
@@ -67,25 +106,32 @@ class FakeTraeHandler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         server = self.server
         path = self.path.split("?", 1)[0]
+        header_map = {k.lower(): v for k, v in self.headers.items()}
+        if path == DETAIL_PATH:
+            self._handle_catalog(server, header_map)
+            return
+        if path == EXCHANGE_PATH:
+            self._handle_exchange(server)
+            return
         if path != CHAT_PATH:
             self._json(404, {"code": 404, "message": "not found"})
             return
+        raw_body = None
         try:
             length = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(length) if length else b""
         except ValueError:
-            length = 0
-        raw = self.rfile.read(length) if length else b""
-        headers = {k.lower(): v for k, v in self.headers.items()}
-        token = headers.get("x-ide-token", "")
+            raw_body = b""
+        token = header_map.get("x-ide-token", "")
         try:
-            body = json.loads(raw.decode("utf-8"))
+            body = json.loads(raw_body.decode("utf-8"))
         except Exception:
             self._json(400, {"code": 4001, "message": "bad json"})
             return
         with server.lock:
-            server.requests.append({"path": path, "headers": headers, "body": body, "token": token})
+            server.requests.append({"path": path, "headers": header_map, "body": body, "token": token})
 
-        auth = headers.get("authorization", "")
+        auth = header_map.get("authorization", "")
         if token.startswith("intl-"):
             if not auth.startswith("Bearer "):
                 self._json(401, {"code": 1001, "message": "expected Bearer auth"})
@@ -106,6 +152,26 @@ class FakeTraeHandler(BaseHTTPRequestHandler):
             if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
                 self._json(400, {"code": 4001, "message": "messages[%d].content must be a parts array" % i})
                 return
+        # Native tool DTO: {"type":"function","function":{"name","description","parameters": <JSON string>}}
+        tools = body.get("tools")
+        if tools is not None:
+            if not isinstance(tools, list) or not tools:
+                self._json(400, {"code": 4001, "message": "tools must be a non-empty list"})
+                return
+            for i, tool in enumerate(tools):
+                fn = tool.get("function") if isinstance(tool, dict) else None
+                if not isinstance(tool, dict) or tool.get("type") != "function" or not isinstance(fn, dict):
+                    self._json(400, {"code": 4001, "message": "tools[%d] is malformed" % i})
+                    return
+                if not isinstance(fn.get("parameters"), str):
+                    self._json(400, {"code": 4001, "message": "tools[%d].function.parameters must be a JSON string" % i})
+                    return
+                if "strict" in fn:
+                    self._json(400, {"code": 4001, "message": "tools[%d].function.strict is not supported" % i})
+                    return
+        if "tool_choice" in body and not isinstance(body["tool_choice"], str):
+            self._json(400, {"code": 4001, "message": "tool_choice must be a string"})
+            return
 
         if token == "cn-authfail":
             self._json(401, {"code": 1001, "message": "token rejected"})
@@ -131,6 +197,37 @@ class FakeTraeHandler(BaseHTTPRequestHandler):
                 self._chunk(sse_frame("error", {"code": 1005, "message": "plan does not include this model"}))
                 self._finish_chunks()
                 return
+            if token == "cn-toolerr":
+                self._chunk(sse_frame("error", {"code": 4027, "message": "tool schema rejected"}))
+                self._finish_chunks()
+                return
+            if model == "tool-model":
+                self._chunk(
+                    sse_frame(
+                        "output",
+                        {
+                            "response": "",
+                            "reasoning_content": None,
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_abc123",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"},
+                                }
+                            ],
+                        },
+                    )
+                )
+                self._chunk(
+                    sse_frame(
+                        "token_usage",
+                        {"prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52},
+                    )
+                )
+                self._chunk(sse_frame("done", {"finish_reason": "tool_calls"}))
+                self._finish_chunks()
+                return
             if model == "reason-model":
                 self._chunk(sse_frame("output", {"response": "", "reasoning_content": "先想一下", "tool_calls": None}))
             for text in server.stream_texts:
@@ -152,6 +249,45 @@ class FakeTraeHandler(BaseHTTPRequestHandler):
             self._finish_chunks()
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _handle_catalog(self, server, header_map) -> None:
+        body = self._read_json()
+        if not isinstance(body, dict):
+            self._json(400, {"code": 4001, "message": "bad json"})
+            return
+        with server.lock:
+            server.catalog_calls.append({"headers": header_map, "body": body})
+        function = str(body.get("function") or "solo_work_lite")
+        models = server.catalog_models.get(function, [])
+        self._json(200, {"code": 0, "Result": {"config_list": models}})
+
+    def _handle_exchange(self, server) -> None:
+        body = self._read_json()
+        if not isinstance(body, dict):
+            self._json(400, {"Code": 4001, "Message": "bad json"})
+            return
+        with server.lock:
+            server.exchange_calls.append(body)
+        refresh_token = str(body.get("RefreshToken") or "")
+        if not refresh_token or refresh_token == "rt-bad":
+            self._json(400, {"Code": 4001, "Message": "invalid refresh token"})
+            return
+        with server.lock:
+            server.refresh_counter += 1
+            n = server.refresh_counter
+        now = time.time()
+        self._json(
+            200,
+            {
+                "Result": {
+                    "Token": "cn-refreshed-%d" % n,
+                    "RefreshToken": "rt-rotated-%d" % n,
+                    "TokenExpireAt": int((now + 3600) * 1000),
+                    "RefreshExpireAt": int((now + 86400 * 30) * 1000),
+                    "TokenExpireDuration": 3600,
+                }
+            },
+        )
 
 
 def start_fake() -> FakeTraeServer:
@@ -216,6 +352,23 @@ def parse_sse(raw: bytes):
             events.append("[DONE]")
         else:
             events.append(json.loads(data))
+    return events
+
+
+def parse_sse_named(raw: bytes):
+    """Return ``[(event, data)]`` for SSE streams that carry ``event:`` lines."""
+    events = []
+    event = ""
+    for line in raw.decode("utf-8").splitlines():
+        if line.startswith("event:"):
+            event = line[6:].strip()
+        elif line.startswith("data: "):
+            data = line[6:].strip()
+            try:
+                events.append((event, json.loads(data)))
+            except Exception:
+                events.append((event, data))
+            event = ""
     return events
 
 

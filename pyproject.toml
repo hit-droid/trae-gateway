@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trae-gateway"
-version = "0.1.0"
-description = "OpenAI-compatible reverse-proxy gateway for Trae (CN / INTL): account pool, SSE translation, metrics"
+version = "0.2.0"
+description = "Multi-protocol reverse-proxy gateway for Trae (CN / INTL): OpenAI chat/completions/responses + Anthropic messages, account pool, OAuth refresh, model discovery, rate limiting, metrics"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

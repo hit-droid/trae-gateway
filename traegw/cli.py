@@ -4,9 +4,11 @@ Commands::
 
     traegw serve    [--config PATH] [--host H] [--port P]
     traegw doctor   [--config PATH] [--live --model M]
-    traegw chat     [--config PATH] --model M "prompt" [--stream]
-    traegw models   [--config PATH]
-    traegw bench    [--config PATH] --model M [-n N] [-c C]
+    traegw chat     [--config PATH] --model M "prompt" [--stream] [--protocol P]
+    traegw models   [--config PATH] [--discover] [--verbose]
+    traegw stats    [--config PATH] [--reset] [--json]
+    traegw refresh  [--config PATH] [--account NAME]
+    traegw bench    [--config PATH] --model M [-n N] [-j J]
     traegw accounts [--config PATH]
 """
 
@@ -64,6 +66,18 @@ def cmd_serve(args) -> int:
         print("  auth: api key required (" + str(len(cfg.api_keys)) + " key(s))", flush=True)
     else:
         print("  auth: OPEN (no server.api_keys configured)", flush=True)
+    print("  load balancer: " + cfg.load_balancer, flush=True)
+    if cfg.rate_limit_rpm or cfg.rate_limit_tpm:
+        print(
+            "  rate limit: rpm=" + str(cfg.rate_limit_rpm) + " tpm=" + str(cfg.rate_limit_tpm),
+            flush=True,
+        )
+    if cfg.model_discovery:
+        print("  model discovery: on (function=" + cfg.catalog_function + ")", flush=True)
+    if cfg.state_file:
+        print("  token state: " + cfg.state_file, flush=True)
+    if cfg.stats_file:
+        print("  stats: " + cfg.stats_file, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -133,6 +147,20 @@ def cmd_doctor(args) -> int:
         print("api keys: none — the gateway would be OPEN; set server.api_keys")
     if cfg.upstream_hosts:
         print("upstream override: " + ", ".join(cfg.upstream_hosts))
+    print("load balancer: " + cfg.load_balancer)
+    if cfg.rate_limit_rpm or cfg.rate_limit_tpm:
+        print("rate limit: rpm=" + str(cfg.rate_limit_rpm) + " tpm=" + str(cfg.rate_limit_tpm))
+    else:
+        print("rate limit: off")
+    print(
+        "model discovery: "
+        + ("on (function=" + cfg.catalog_function + ", ttl=" + str(int(cfg.catalog_ttl)) + "s)")
+        if cfg.model_discovery
+        else "model discovery: off"
+    )
+    print("token auto-refresh: " + ("on" if cfg.auto_refresh else "off") + " (skew " + str(int(cfg.refresh_skew)) + "s)")
+    print("state file: " + (cfg.state_file or "(none — refreshed tokens are not persisted)"))
+    print("stats file: " + (cfg.stats_file or "(in-memory only)"))
     if cfg.models:
         print("models: " + ", ".join(cfg.models))
     for account in cfg.accounts:
@@ -146,6 +174,12 @@ def cmd_doctor(args) -> int:
             + " hosts="
             + ",".join(hosts_for(account, cfg))
         )
+        extra = []
+        extra.append("refreshable" if account.refresh_token else "no-refresh-token")
+        if account.expires_at:
+            left = int(account.expires_at - time.time())
+            extra.append("expires_in=" + str(left) + "s" + (" (EXPIRED)" if left <= 0 else ""))
+        print("  " + ", ".join(extra))
         if not account.user_id:
             print("  note: user_id unset — device ids are derived from the account name")
     ok = True
@@ -179,20 +213,110 @@ def _api_request(cfg, method: str, path: str, payload=None, timeout: float = 300
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+def _response_text(protocol: str, body: dict) -> str:
+    """Pull the assistant text out of a non-streaming response."""
+    if protocol == "chat":
+        choices = body.get("choices") or []
+        if choices:
+            return (choices[0].get("message") or {}).get("content") or ""
+        return ""
+    if protocol == "completions":
+        choices = body.get("choices") or []
+        return (choices[0].get("text") or "") if choices else ""
+    if protocol == "responses":
+        if isinstance(body.get("output_text"), str):
+            return body["output_text"]
+        parts = []
+        for item in body.get("output") or []:
+            for block in item.get("content") or []:
+                if isinstance(block, dict) and block.get("type") in ("output_text", "text"):
+                    parts.append(str(block.get("text") or ""))
+        return "".join(parts)
+    if protocol == "anthropic":
+        parts = []
+        for block in body.get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text") or ""))
+        return "".join(parts)
+    return ""
+
+
+def _stream_text(protocol: str, event: str, data: str) -> tuple[str, bool]:
+    """Return ``(text, is_error)`` for one SSE frame in the given protocol."""
+    if not data or data == "[DONE]":
+        return "", False
+    try:
+        chunk = json.loads(data)
+    except Exception:
+        return "", False
+    if not isinstance(chunk, dict):
+        return "", False
+    if protocol in ("chat", "completions"):
+        if "error" in chunk:
+            return str(chunk["error"]), True
+        for choice in chunk.get("choices") or []:
+            if protocol == "chat":
+                delta = choice.get("delta") or {}
+                text = delta.get("content") or ""
+            else:
+                text = choice.get("text") or ""
+            if text:
+                return str(text), False
+        return "", False
+    if protocol == "responses":
+        kind = chunk.get("type") or event
+        if kind == "error" or "error" in chunk and kind not in ("response.failed",):
+            if kind == "error":
+                return str(chunk.get("message") or chunk.get("error") or chunk), True
+        if kind == "response.output_text.delta":
+            return str(chunk.get("delta") or ""), False
+        if kind == "response.failed":
+            err = chunk.get("response", {}).get("error") if isinstance(chunk.get("response"), dict) else None
+            return str(err or chunk), True
+        return "", False
+    if protocol == "anthropic":
+        kind = chunk.get("type") or event
+        if kind == "error":
+            return json.dumps(chunk.get("error") or chunk, ensure_ascii=False), True
+        if kind == "content_block_delta":
+            delta = chunk.get("delta") or {}
+            if delta.get("type") == "text_delta":
+                return str(delta.get("text") or ""), False
+        return "", False
+    return "", False
+
+
 # ---------------------------------------------------------------------------
 # chat
 # ---------------------------------------------------------------------------
 def cmd_chat(args) -> int:
     cfg = _load(args.config)
-    payload = {
-        "model": args.model,
-        "messages": [{"role": "user", "content": args.prompt}],
-        "stream": bool(args.stream),
-    }
-    if args.max_tokens:
+    protocol = args.protocol
+    if protocol == "chat":
+        path = "/v1/chat/completions"
+        payload = {
+            "model": args.model,
+            "messages": [{"role": "user", "content": args.prompt}],
+            "stream": bool(args.stream),
+        }
+    elif protocol == "completions":
+        path = "/v1/completions"
+        payload = {"model": args.model, "prompt": args.prompt, "stream": bool(args.stream)}
+    elif protocol == "responses":
+        path = "/v1/responses"
+        payload = {"model": args.model, "input": args.prompt, "stream": bool(args.stream)}
+    else:  # messages
+        path = "/v1/messages"
+        payload = {
+            "model": args.model,
+            "max_tokens": args.max_tokens or 1024,
+            "messages": [{"role": "user", "content": args.prompt}],
+            "stream": bool(args.stream),
+        }
+    if args.max_tokens and "max_tokens" not in payload:
         payload["max_tokens"] = args.max_tokens
     try:
-        resp = _api_request(cfg, "POST", "/v1/chat/completions", payload, timeout=args.timeout)
+        resp = _api_request(cfg, "POST", path, payload, timeout=args.timeout)
     except urllib.error.HTTPError as exc:
         print(exc.read().decode("utf-8", "replace"), file=sys.stderr)
         return 1
@@ -200,26 +324,27 @@ def cmd_chat(args) -> int:
         print("error: cannot reach gateway: " + str(exc), file=sys.stderr)
         return 1
     if args.stream:
+        event = ""
         for raw in resp:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data: "):
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if not line:
+                event = ""
                 continue
-            data = line[6:].strip()
+            if line.startswith("event:"):
+                event = line[6:].strip()
+                continue
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
             if data == "[DONE]":
                 break
-            try:
-                chunk = json.loads(data)
-            except Exception:
-                continue
-            if "error" in chunk:
-                print("error: " + str(chunk["error"]), file=sys.stderr)
+            text, is_error = _stream_text(protocol, event, data)
+            if is_error:
+                print("error: " + text, file=sys.stderr)
                 return 1
-            for choice in chunk.get("choices") or []:
-                delta = choice.get("delta") or {}
-                text = delta.get("content") or ""
-                if text:
-                    sys.stdout.write(text)
-                    sys.stdout.flush()
+            if text:
+                sys.stdout.write(text)
+                sys.stdout.flush()
         print()
         return 0
     try:
@@ -227,12 +352,10 @@ def cmd_chat(args) -> int:
     except Exception as exc:
         print("error: bad response from gateway: " + str(exc), file=sys.stderr)
         return 1
-    if "error" in body:
+    if "error" in body and isinstance(body["error"], dict):
         print("error: " + json.dumps(body["error"], ensure_ascii=False), file=sys.stderr)
         return 1
-    choices = body.get("choices") or []
-    if choices:
-        print((choices[0].get("message") or {}).get("content") or "")
+    print(_response_text(protocol, body))
     usage = body.get("usage") or {}
     if args.verbose and usage:
         print(json.dumps(usage, ensure_ascii=False), file=sys.stderr)
@@ -244,6 +367,18 @@ def cmd_chat(args) -> int:
 # ---------------------------------------------------------------------------
 def cmd_models(args) -> int:
     cfg = _load(args.config)
+    if args.discover:
+        try:
+            resp = _api_request(cfg, "POST", "/admin/catalog/refresh", {}, timeout=60)
+            result = json.loads(resp.read().decode("utf-8"))
+            print(
+                "discovered %d model(s) via function=%s from account=%s"
+                % (result.get("count", 0), result.get("function", "?"), result.get("source", "?"))
+            )
+        except urllib.error.HTTPError as exc:
+            print("catalog refresh failed: " + exc.read().decode("utf-8", "replace")[:300], file=sys.stderr)
+        except Exception as exc:
+            print("catalog refresh skipped: " + str(exc), file=sys.stderr)
     try:
         resp = _api_request(cfg, "GET", "/v1/models", timeout=30)
         body = json.loads(resp.read().decode("utf-8"))
@@ -256,7 +391,16 @@ def cmd_models(args) -> int:
         print("error: " + str(exc), file=sys.stderr)
         return 1
     for item in body.get("data") or []:
-        print(item.get("id"))
+        if args.verbose:
+            extra = []
+            if item.get("display_name"):
+                extra.append("display_name=" + str(item["display_name"]))
+            if item.get("source"):
+                extra.append("source=" + str(item["source"]))
+            suffix = ("  " + " ".join(extra)) if extra else ""
+            print(str(item.get("id")) + suffix)
+        else:
+            print(item.get("id"))
     return 0
 
 
@@ -264,11 +408,118 @@ def cmd_accounts(args) -> int:
     cfg = _load(args.config)
     print("config: " + (cfg.source_path or "(environment variables)"))
     for account in cfg.accounts:
+        extras = []
+        if account.refresh_token:
+            extras.append("refreshable")
+        if account.expires_at:
+            extras.append("expires_at=" + str(int(account.expires_at)))
+        suffix = ("  " + " ".join(extras)) if extras else ""
         print(
-            "%-16s realm=%-4s token=%s user_id=%s"
-            % (account.name, account.realm, _mask(account.token), account.user_id or "-")
+            "%-16s realm=%-4s token=%s user_id=%s%s"
+            % (account.name, account.realm, _mask(account.token), account.user_id or "-", suffix)
         )
     return 0
+
+
+# ---------------------------------------------------------------------------
+# stats
+# ---------------------------------------------------------------------------
+def cmd_stats(args) -> int:
+    cfg = _load(args.config)
+    try:
+        if args.reset:
+            resp = _api_request(cfg, "POST", "/admin/stats/reset", {}, timeout=30)
+            resp.read()
+            if not args.json:
+                print("stats reset")
+        resp = _api_request(cfg, "GET", "/admin/stats", timeout=30)
+        body = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        print("error: " + str(exc), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(body, ensure_ascii=False, indent=2))
+        return 0
+    totals = body.get("totals") or {}
+    print(
+        "requests: %d (ok=%d client_errors=%d server_errors=%d streams=%d)"
+        % (
+            totals.get("requests", 0),
+            totals.get("ok", 0),
+            totals.get("client_errors", 0),
+            totals.get("server_errors", 0),
+            totals.get("streams", 0),
+        )
+    )
+    print(
+        "tokens: prompt=%d completion=%d total=%d"
+        % (totals.get("prompt_tokens", 0), totals.get("completion_tokens", 0), totals.get("total_tokens", 0))
+    )
+
+    def _table(title: str, data: dict, cols: list[str]) -> None:
+        if not data:
+            return
+        print(title + ":")
+        for key in sorted(data):
+            row = data[key]
+            print("  %-32s %s" % (key, " ".join("%s=%s" % (c, row.get(c, 0)) for c in cols)))
+
+    _table("endpoints", body.get("by_endpoint") or {}, ["requests", "errors", "prompt_tokens", "completion_tokens"])
+    _table("models", body.get("by_model") or {}, ["requests", "errors", "prompt_tokens", "completion_tokens"])
+    _table("accounts", body.get("by_account") or {}, ["requests", "successes", "failures"])
+    if body.get("by_status"):
+        print("status: " + " ".join("%s=%s" % (k, v) for k, v in sorted(body["by_status"].items())))
+    rate = body.get("rate_limit") or {}
+    print(
+        "rate limit: rpm=%s tpm=%s keys=%d"
+        % (rate.get("rpm_limit", 0), rate.get("tpm_limit", 0), len(rate.get("keys") or {}))
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# refresh (OAuth token exchange, offline CLI)
+# ---------------------------------------------------------------------------
+def cmd_refresh(args) -> int:
+    from .oauth import TokenStore, apply_token_state
+
+    cfg = _load(args.config)
+    store = TokenStore(cfg)
+    cfg.accounts = apply_token_state(cfg.accounts, store.state)
+    targets = cfg.accounts
+    if args.account:
+        targets = [a for a in targets if a.name == args.account]
+        if not targets:
+            _die("unknown account: " + args.account, 2)
+    if not targets:
+        _die("no accounts configured", 2)
+    failures = 0
+    for account in targets:
+        if not account.refresh_token:
+            print("%s: skipped (no refresh_token)" % account.name)
+            failures += 1
+            continue
+        try:
+            fresh = store.refresh(account)
+        except Exception as exc:
+            print("%s: FAILED %s" % (account.name, str(exc)[:300]))
+            failures += 1
+            continue
+        expires = (
+            time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(fresh.expires_at)) if fresh.expires_at else "unknown"
+        )
+        print(
+            "%s: ok token=%s expires=%s%s"
+            % (
+                account.name,
+                _mask(fresh.token),
+                expires,
+                "" if cfg.state_file else "  (no state_file configured — token not persisted)",
+            )
+        )
+    if cfg.state_file and not failures:
+        print("saved rotated tokens to " + cfg.state_file)
+    return 0 if not failures else 1
 
 
 # ---------------------------------------------------------------------------
@@ -347,7 +598,7 @@ def cmd_bench(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="traegw",
-        description="OpenAI-compatible reverse-proxy gateway for Trae (CN / INTL).",
+        description="Multi-protocol reverse-proxy gateway for Trae (CN / INTL).",
     )
     parser.add_argument("--version", action="version", version="traegw " + __version__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -368,6 +619,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("chat", help="send one prompt through a running gateway")
     p.add_argument("--config", "-c", default=None)
     p.add_argument("--model", "-m", required=True)
+    p.add_argument("--protocol", choices=["chat", "completions", "responses", "messages"], default="chat")
     p.add_argument("--stream", action="store_true")
     p.add_argument("--max-tokens", type=int, default=None)
     p.add_argument("--timeout", type=float, default=300.0)
@@ -377,7 +629,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("models", help="list models through a running gateway (or from config)")
     p.add_argument("--config", "-c", default=None)
+    p.add_argument("--discover", action="store_true", help="refresh the upstream model catalog first")
+    p.add_argument("--verbose", "-v", action="store_true", help="show source / display name columns")
     p.set_defaults(func=cmd_models)
+
+    p = sub.add_parser("stats", help="show aggregated gateway statistics")
+    p.add_argument("--config", "-c", default=None)
+    p.add_argument("--reset", action="store_true", help="reset counters before printing")
+    p.add_argument("--json", action="store_true", help="print the raw JSON snapshot")
+    p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("refresh", help="exchange refresh tokens for fresh access tokens")
+    p.add_argument("--config", "-c", default=None)
+    p.add_argument("--account", default=None, help="refresh only this account (default: all)")
+    p.set_defaults(func=cmd_refresh)
 
     p = sub.add_parser("accounts", help="print configured accounts (masked tokens)")
     p.add_argument("--config", "-c", default=None)

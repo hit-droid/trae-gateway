@@ -28,7 +28,7 @@ class CliTests(unittest.TestCase):
     def test_version(self):
         proc = run_cli("--version")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("traegw 0.1.0", proc.stdout)
+        self.assertIn("traegw 0.2.0", proc.stdout)
 
     def test_doctor_missing_config(self):
         proc = run_cli("doctor", "-c", "/nonexistent-traegw.toml")

@@ -62,9 +62,13 @@ class BasicServerTests(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(body["error"]["code"], "not_found")
 
-    def test_completions_endpoint_not_implemented(self):
-        status, body = self.client.json("POST", "/v1/completions", {"model": "demo-model"})
-        self.assertEqual(status, 501)
+    def test_completions_endpoint(self):
+        status, body = self.client.json("POST", "/v1/completions", {"model": "demo-model", "prompt": "打个招呼"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["object"], "text_completion")
+        self.assertEqual(body["choices"][0]["text"], "你好，世界")
+        self.assertEqual(body["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(body["usage"]["total_tokens"], 71)
 
     def test_metrics_exposition(self):
         status, raw, _ = self.client.request("GET", "/metrics", key=None)
@@ -74,7 +78,7 @@ class BasicServerTests(unittest.TestCase):
         self.assertIn("# TYPE traegw_request_duration_seconds histogram", text)
         self.assertIn("traegw_upstream_attempts_total", text)
         self.assertIn("traegw_gateway_info", text)
-        self.assertIn('version="0.1.0"', text)
+        self.assertIn('version="0.2.0"', text)
 
     # -- chat ----------------------------------------------------------------
     def test_chat_requires_auth(self):
